@@ -1,8 +1,37 @@
 # YOLOv4-tiny 416×416 の Ryzen AI NPU 評価
 
+## Darknet 重みから FP32 TorchScript と FP32 ONNX を生成する
+
+Darknet 公式の COCO 80クラス学習済み重みを FP32 の TorchScript `models/yolov4-tiny-fp32.pt` に保存し、そのファイルを読み込んで Opset 17 の `models/yolov4-tiny-fp32.onnx` に変換した。ONNX Checker を通過し、3種類の入力で PyTorch と ONNX Runtime CPU の出力を比較した最大絶対誤差は `3.53×10⁻⁵` だった。 [Darknet 公式重み](https://github.com/AlexeyAB/darknet/releases/tag/darknet_yolo_v4_pre)
+
+リポジトリのルートで実行する。PyTorch、NumPy、ONNX、CPU 版 ONNX Runtime を導入した Python 3.12 環境を使う。変換と検証は CPU で行う。 [FP32 変換スクリプト](scripts/export.py)
+
+```bash
+darknet_dir="$PWD/outputs/yolov4-darknet"
+mkdir -p "$darknet_dir"
+
+curl -fL https://raw.githubusercontent.com/AlexeyAB/darknet/master/cfg/yolov4-tiny.cfg \
+  -o "$darknet_dir/yolov4-tiny.cfg"
+curl -fL https://github.com/AlexeyAB/darknet/releases/download/darknet_yolo_v4_pre/yolov4-tiny.weights \
+  -o "$darknet_dir/yolov4-tiny.weights"
+
+python scripts/export.py \
+  --cfg "$darknet_dir/yolov4-tiny.cfg" \
+  --weights "$darknet_dir/yolov4-tiny.weights" \
+  --output-dir models
+```
+
+`export.py` は `.cfg` に沿って PyTorch モデルを構成し、`.weights` のパラメーターを読み込む。TorchScript の `.pt` を保存してから `torch.jit.load` で再読込し、そのモデルを FP32 ONNX に変換する。既存の `.pt` または ONNX がある場合は、新しい `--output-dir` を指定する。
+
+### 入出力
+
+入力 `images` は FP32 NCHW `[1, 3, 416, 416]` 固定で、画像を416×416にリサイズし、RGB、値域0–1に変換する。出力は FP32 の検出ヘッド `head_stride32`（`[1, 255, 13, 13]`）と `head_stride16`（`[1, 255, 26, 26]`）。CPU 側で Darknet のアンカーを使って座標を復元し、各アンカーの最高スコアのクラスを選んでクラス別 NMS を適用する。
+
+## NPU の評価環境と実測結果
+
 2026年12月10日に、Ryzen AI MAX+ 395 の Strix Halo NPU で YOLOv4-tiny の BF16、A8W8、A16W8 を評価した。Ryzen AI Software 1.9.0、ONNX Runtime Vitis AI 1.30.0、XRT 2.26.89、Python 3.12.13 を使用した。量子化には AMD Quark 0.11.2 を使用した。
 
-## 精度と性能
+### 精度と性能
 
 | モデル | COCO AP@[.50:.95] | AP の FP32 比 | AP50 | AP50 の FP32 比 | 前後処理込み FPS | 推論単体 FPS | NPU サブグラフ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -16,17 +45,21 @@
 
 SDK のコンパイルログと XRT の完了カウンターで各モデルの NPU 実行を確認した。ORT プロファイルでは、改善版 A16W8 の19個の LeakyReLU が CPU EP に配置された。改善版の FPS には、この CPU 処理と NPU サブグラフ間の実行時間が含まれる。 [全モデルの測定結果](results/ryzenai-1.9.0/summary.json) · [A16W8 の改善前後](results/ryzenai-1.9.0/a16w8-improvement.json)
 
-## FP32 モデルと入出力
-
-Darknet 公式の COCO 80クラス学習済み重みを FP32 の TorchScript `models/yolov4-tiny-fp32.pt` に保存し、そのファイルを読み込んで Opset 17 の `models/yolov4-tiny-fp32.onnx` に変換した。ONNX Checker を通過し、3種類の入力で PyTorch と ONNX Runtime CPU の出力を比較した最大絶対誤差は `3.53×10⁻⁵` だった。 [Darknet 公式重み](https://github.com/AlexeyAB/darknet/releases/tag/darknet_yolo_v4_pre)
-
-入力 `images` は FP32 NCHW `[1, 3, 416, 416]` 固定で、画像を416×416にリサイズし、RGB、値域0–1に変換する。出力は FP32 の検出ヘッド `head_stride32`（`[1, 255, 13, 13]`）と `head_stride16`（`[1, 255, 26, 26]`）。CPU 側で Darknet のアンカーを使って座標を復元し、各アンカーの最高スコアのクラスを選んでクラス別 NMS を適用する。
-
 ## NPU モデルの生成
 
 校正には `~/yolotest/calib_images` と `~/yolotest/calib2` の画像を SHA-256 で重複排除した82枚を使った。BF16 は元の FP32 ONNX を SDK で直接コンパイルした。A8W8 は第18層の畳み込みを出力チャネル方向に2分割してから Quark の A8W8 プリセットを適用した。分割前後の FP32 出力は3種類の入力で一致した。
 
 改善版 A16W8 では、Quark の A16W8 プリセットで畳み込みと LeakyReLU の間の QDQ（QuantizeLinear と DequantizeLinear）を保持した。ONNX グラフの全21畳み込みについて、活性化が INT16、重みが INT8 であることを確認した。改善版は元の FP32 ONNX から生成した。 [変換スクリプト](benchmarks/build_yolov4_npu.py)
+
+### `build_yolov4_npu.py` のサブコマンド
+
+| サブコマンド | 入力 | 処理と出力 |
+| --- | --- | --- |
+| `split-conv18` | `export.py` が作成した FP32 ONNX | 第18層の畳み込みを128出力チャネルずつの2本に分け、出力を元の順序で連結した FP32 ONNX を保存する。今回の A8W8 評価ではこの ONNX を量子化した。 |
+| `quantize` | FP32 ONNX と校正マニフェスト | AMD Quark の `--precision a8w8` または `--precision a16w8` で校正し、QDQ ONNX を保存する。改善版 A16W8 を生成するには `--keep-conv-leaky-qdq` を指定する。 |
+| `compile` | FP32 または QDQ ONNX と試験画像 | Ryzen AI SDK の Vitis AI EP でコンパイルし、試験画像を1枚推論して、EP コンテキストを埋め込んだ ONNX を保存する。BF16 は FP32 ONNX を渡す。A8W8 と A16W8 は `quantize` の出力を渡す。 |
+
+各サブコマンドに `--model` と `--output` を指定する。`quantize` には `yolov4_tiny.py calibration` が生成する `manifest.json` を `--calibration` で渡す。`compile` には初回推論に使う画像を `--image` で渡す。
 
 下表のファイルは `models/ryzenai-1.9.0/` にある。`*-ctx.onnx` は環境に合わせて生成した埋め込み EP コンテキストである。
 
