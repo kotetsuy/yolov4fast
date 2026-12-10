@@ -111,3 +111,25 @@ python benchmarks/yolov4_tiny.py benchmark --backend npu --model "$context" \
   --image "$image" --warmup 100 --runs 1000 \
   --output "$work_dir/a16w8-benchmark.json"
 ```
+
+## Ryzen AI Software 1.8.0 を使う場合
+
+本ページの YOLOv4-tiny の実測は SDK 1.9.0 で行った。SDK 1.8.0 でのコンパイル、NPU への演算配置、精度、速度は未検証である。
+
+### Python 環境と NPU ドライバー
+
+1.8.0 用の Python 3.12 環境で、SDK 同梱の Vitis AI 対応 ONNX Runtime 1.27.0 を使う。AMD の 1.8.0 Linux 手順には Ubuntu 24.04 向けの XRT 2.25.37 と amdxdna プラグイン 2.25.260102.56 が記載されている。Ubuntu 26.04 で使う場合は、対象カーネルとドライバーの組み合わせで `xrt-smi examine` と SDK 同梱の `quicktest.py` を実行し、NPU の認識と推論を確認する。1.8.0 の Python 環境を有効化した後、`python -c 'import onnxruntime as ort; print(ort.__version__, ort.get_available_providers())'` でバージョンと `VitisAIExecutionProvider` の有無を確認する。 [AMD の 1.8.0 Linux 導入手順](https://ryzenai.docs.amd.com/en/1.8/linux.html)
+
+### 1.8.0 での再コンパイル
+
+1.8.0 の Vitis AI EP で各モデルを再コンパイルし、出力先を `models/ryzenai-1.8.0/` に指定する。`build_yolov4_npu.py compile` は出力先の親ディレクトリに `cache/` を作るため、この指定で EP コンテキストとキャッシュを 1.8.0 専用にできる。実行時には 1.8.0 で生成した `*-ctx.onnx` を使う。 [AMD の 1.8.0 コンパイル・デプロイ手順](https://ryzenai.docs.amd.com/en/1.8/modelrun.html)
+
+| 精度 | 1.8.0 で `compile --model` に渡すファイル |
+| --- | --- |
+| BF16 | `models/yolov4-tiny-fp32.onnx` |
+| A8W8 | `models/ryzenai-1.9.0/yolov4-tiny-split18-a8w8.onnx` |
+| A16W8 | `models/ryzenai-1.9.0/yolov4-tiny-a16w8-preserve-qdq.onnx` |
+
+整数モデルはまず表の QDQ ONNX を使い、1.8.0 の既定バックエンド X2 でコンパイルする。量子化済み ONNX を作り直す場合、A16W8 では `quantize --precision a16w8 --keep-conv-leaky-qdq` を指定し、畳み込みと LeakyReLU の間の QDQ を保持する。この設定で達成した FP32 比90.13%は 1.9.0 での測定値である。 [AMD の 1.8.0 整数モデル設定](https://ryzenai.docs.amd.com/en/1.8/modelrun.html#using-int8-models)
+
+1.8.0 で初回推論が通ったら、コンパイルログの NPU サブグラフ数と ORT プロファイルの CPU 配置を確認する。続いて、同じ COCO val2017 全5,000枚と速度測定条件で評価し、結果は `results/ryzenai-1.8.0/` に保存する。
